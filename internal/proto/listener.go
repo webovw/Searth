@@ -1,0 +1,124 @@
+package proto
+
+import (
+	"errors"
+	"net"
+
+	"mikan/internal/netaddr"
+)
+
+// Slot is one pre-provisioned credential set: every listener carries all of them, so a
+// new user needs no listener restart.
+type Slot struct {
+	Name   string `json:"name"`
+	UUID   string `json:"uuid"`
+	Secret string `json:"secret"`
+}
+
+// Cert is the node's certificate on disk.
+type Cert struct {
+	CertPath, KeyPath string
+}
+
+// RealityMaxTimeDiff bounds how far a REALITY client's clock may be from the server's,
+// in milliseconds as the Citrus core reads it, like Xray's maxTimeDiff (mihomo took
+// microseconds). Without it a recorded ClientHello replays forever: the server then answers
+// it itself and not as its target would, and is exposed. Ten minutes: devices keep their
+// clocks by the network to seconds, and the window is how long a recorded ClientHello stays
+// worth replaying and how long the core has to remember the ones it has seen. It was two
+// hours until 0.5.2.1. A template may set its own value.
+const RealityMaxTimeDiff = int64(10 * 60 * 1_000)
+
+// Listener renders the mihomo listener: the template minus mikan's section, plus name,
+// port, listen address, users and, where the protocol needs it, the node certificate.
+func Listener(t Template, name, listen, port string, slots []Slot, cert Cert, o Options) (map[string]any, error) {
+	if err := Validate(t, o); err != nil {
+		return nil, err
+	}
+	ext := t.Ext()
+	l := make(map[string]any, len(t)+5)
+	for k, v := range t {
+		if k != extKey {
+			l[k] = DeepCopy(v)
+		}
+	}
+	if listen == "" {
+		listen = "0.0.0.0"
+	}
+	if r, ok := RealityOf(t); ok {
+		// The section as the core reads it: the lists as lists, which it takes alone, where
+		// the template may name one value without one.
+		rc := r.Section()
+		l[realitySection] = rc
+		if _, set := rc[realityMaxTimeDiff]; !set {
+			rc[realityMaxTimeDiff] = RealityMaxTimeDiff
+		}
+		// A dest given by name is dialed at the address it resolves to there and then, which
+		// must be public: the panel checked the name when it was saved, and a name that leads
+		// inside later does not reach in. A dest that is local on purpose goes without the flag:
+		// the panel's own HTTPS (self-steal) on the node's loopback, a private address or a
+		// bare name. The core refuses a listener that has both, and it dials dest for every
+		// connection, its own clients included; an address the core does not take for one on
+		// the internet (a documentation or a reserved range) goes without it as well.
+		if host, _, err := net.SplitHostPort(r.Dest); err == nil && netaddr.GlobalHost(host) {
+			rc["public-dest"] = true
+		}
+	}
+	l["name"], l["port"], l["listen"] = name, port, listen
+	if !Shared(t) {
+		l["users"] = users(t, slots, ext)
+	}
+	listenerExtra(t, l)
+	cdnListener(t, l)
+	if t.NodeCert() {
+		if cert.CertPath == "" {
+			return nil, errors.New("no node certificate for " + t.Type())
+		}
+		l["certificate"], l["private-key"] = cert.CertPath, cert.KeyPath
+	}
+	return l, nil
+}
+
+// users follows mihomo's per-type layout. The name the listener reports in
+// metadata.InUser is the slot name, except TUIC which reports the UUID; the node's
+// registry resolves both.
+func users(t Template, slots []Slot, ext Ext) any {
+	switch t.Type() {
+	case "vless":
+		out := make([]map[string]any, 0, len(slots))
+		for _, s := range slots {
+			u := map[string]any{"username": s.Name, "uuid": s.UUID}
+			if ext.Flow != "" {
+				u["flow"] = ext.Flow
+			}
+			out = append(out, u)
+		}
+		return out
+	case "shadowsocks":
+		// The listener's password stays the server's key; each user has one of its own.
+		cipher := t.str("cipher")
+		out := make([]map[string]any, 0, len(slots))
+		for _, s := range slots {
+			out = append(out, map[string]any{"name": s.Name, "password": SSUserKey(cipher, s.Secret)})
+		}
+		return out
+	case "trojan", "trusttunnel", "shadowquic":
+		out := make([]map[string]any, 0, len(slots))
+		for _, s := range slots {
+			out = append(out, map[string]any{"username": s.Name, "password": s.Secret})
+		}
+		return out
+	case "tuic":
+		m := make(map[string]string, len(slots))
+		for _, s := range slots {
+			m[s.UUID] = s.Secret
+		}
+		return m
+	default: // hysteria2, anytls, mieru
+		m := make(map[string]string, len(slots))
+		for _, s := range slots {
+			m[s.Name] = s.Secret
+		}
+		return m
+	}
+}

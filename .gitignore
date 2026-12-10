@@ -1,0 +1,34 @@
+# build output
+/bin/
+/dist/
+web/dist/
+installer/target/
+node_modules/
+# Python's bytecode, left by a run of test/subrelay's tests
+__pycache__/
+*.py[cod]
+
+# runtime data and secrets (the release signing key never enters the repo)
+*.pem
+release-signing*
+/data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example
+
+# local documentation
+/docs/
+
+# editors / OS / local tooling
+.claude/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# release artifacts
+/release/
+.github/assets/avatar-concepts/

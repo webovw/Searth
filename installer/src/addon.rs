@@ -1,0 +1,599 @@
+//! Addons of the marketplace (getmikan/marketplace): small services next to the panel, run
+//! as their own compose project so panel updates never touch them. Payment adapters speak
+//! protocol 1; bots, pages and the rest protocol 2, which also gives them a token to call the
+//! panel's API for addons. The panel has no Docker socket: it asks through files in its data
+//! directory (internal/panel/addons), and `mikan update --requested` hands the requests here.
+//!
+//!   addons/requests/<seq>-<id>.json  the panel: {"action": "install" | "remove", "id", "at"},
+//!                        for an addon of the admin's own also "source" (custom | external)
+//!                        with "image" and "digest" or "url", "kind", "mode", "permissions",
+//!                        "mem_mb"; taken oldest first
+//!   addons/state.json    this: what runs where, with its tokens, the addresses of the panel's
+//!                        API for addons, and how the last request went
+//!
+//! An addon comes from the signed catalog (official: ghcr.io/getmikan/, the host's network,
+//! loopback), is an image the admin named by its digest (custom: on the bridge network
+//! mikan-addons, its port published on loopback, the panel's API at the bridge's gateway), or
+//! is a process of the admin's own on a loopback port (external: no container, only tokens).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::lock::{self, Wait};
+use crate::panelfs::Dir;
+use crate::{clock, docker, panelfs, setup};
+
+mod archive;
+mod catalog;
+mod firewall;
+mod project;
+mod queue;
+mod validate;
+
+pub use archive::load;
+pub use firewall::{allow_command, door, parse_doors};
+pub use queue::pending;
+
+use catalog::catalog;
+use firewall::sync_firewall;
+use project::{fetch, up, wait_started};
+use queue::{REQUESTS, Request, drain, queue_dir};
+use validate::{bridge_api, external_listen, loopback, sound, valid_id};
+
+/// The payment adapters' protocol (internal/panel/addons).
+const PROTOCOL: u32 = 1;
+/// That of every other kind.
+const PROTOCOL_2: u32 = 2;
+/// Sources besides the catalog ("" in the state): an image the admin named, a process of
+/// theirs. Protocol 2 only: a payment adapter decides where the money goes.
+const CUSTOM: &str = "custom";
+const EXTERNAL: &str = "external";
+/// Where the panel and this command meet, below DIR; the panel sees it as
+/// /data/panel/addons. What lies there is the panel's to write: root reads only its
+/// requests from there, through panelfs, and keeps its own copy of the state.
+const PANEL_DIR: &str = "data/panel/addons";
+const COMPOSE_DIR: &str = "/opt/mikan/addons";
+/// The state root trusts: the panel cannot see or change it.
+const ROOT_STATE: &str = "/opt/mikan/addons/state.json";
+const PROJECT: &str = "mikan-addons";
+/// The bridge network of custom addons, also the name of its interface (≤ 15 characters).
+const NETWORK: &str = "mikan-addons";
+
+/// The panel's side of the exchange, opened without following a link; None while the
+/// panel has not made it.
+fn panel_dir(create: bool) -> Result<Option<Dir>> {
+    Dir::open(Path::new(crate::DIR), PANEL_DIR, create)
+}
+
+/// An addon this host runs. `token` is what the panel calls the addon with; `panel_token`
+/// (protocol 2) what the addon calls the panel with.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct Installed {
+    pub version: String,
+    /// Empty for an external addon, which has no image.
+    pub image: String,
+    pub digest: String,
+    pub listen: String,
+    pub token: String,
+    /// States written before protocol 2 hold none of the three (protocol 0, no kind, no mode):
+    /// load_from reads them as a payment adapter.
+    #[serde(default)]
+    pub protocol: u32,
+    /// "" is the catalog; custom | external.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub mode: String,
+    /// What the admin approved for an addon of their own (the catalog holds the official ones').
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub panel_token: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mem_mb: u32,
+    pub status: String,
+    pub at: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct LastRequest {
+    pub id: String,
+    pub action: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    pub at: String,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Installed {
+    fn v2(&self) -> bool {
+        self.protocol == PROTOCOL_2
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Default)]
+pub struct State {
+    #[serde(default)]
+    pub adapters: BTreeMap<String, Installed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<LastRequest>,
+    /// The loopback address the panel serves its API for addons on: given out here once, with
+    /// the first addon of protocol 2, and kept.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub panel_api: String,
+    /// The same API on the gateway of the bridge custom addons run on (same port): set while
+    /// one runs, for the panel to listen there too.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub panel_api_bridge: String,
+    /// The version of mikan that wrote this state: the panel holds back what needs a newer host.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_version: String,
+}
+
+/// The adapters as root keeps them: only entries that pass sound() survive.
+pub fn load_state() -> Result<State> {
+    load_from(Path::new(ROOT_STATE))
+}
+
+fn load_from(root_state: &Path) -> Result<State> {
+    let raw = match fs::read(root_state) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut s: State = serde_json::from_slice(&raw).context("the adapters' state is malformed")?;
+    if !s.panel_api.is_empty() && !loopback(&s.panel_api) {
+        crate::warn(&format!("mikan: the panel's API address {:?} in the state is not sound: ignored", s.panel_api));
+        s.panel_api.clear();
+    }
+    if !s.panel_api_bridge.is_empty() && !bridge_api(&s.panel_api_bridge) {
+        crate::warn(&format!("mikan: the panel's API address on the bridge {:?} in the state is not sound: ignored", s.panel_api_bridge));
+        s.panel_api_bridge.clear();
+    }
+    for a in s.adapters.values_mut().filter(|a| a.protocol == 0) {
+        // Written before protocol 2: a payment adapter, with no kind and no mode.
+        a.protocol = PROTOCOL;
+        for (field, own) in [(&mut a.kind, "payment"), (&mut a.mode, "http")] {
+            if field.is_empty() {
+                *field = own.into();
+            }
+        }
+    }
+    s.adapters.retain(|id, a| {
+        let ok = sound(id, a);
+        if !ok {
+            crate::warn(&format!("mikan: the adapter {id:?} in the state is not sound: ignored"));
+        }
+        ok
+    });
+    Ok(s)
+}
+
+/// root's copy first, then the panel's, which holds the tokens it calls adapters with.
+fn save_state(s: &mut State) -> Result<()> {
+    s.host_version = crate::version().to_owned();
+    let data = serde_json::to_string_pretty(s)?;
+    panelfs::write_root(Path::new(ROOT_STATE), data.as_bytes())?;
+    let dir = panel_dir(true)?.context("the panel's directory for the adapters is not there")?;
+    dir.write("state.json", data.as_bytes(), 0o600)
+}
+
+/// `docker`, whatever it answers. Each command for the addons has a time limit: a restore
+/// takes them down in its critical section, and an update brings them up after it.
+fn docker_output(args: &[&str]) -> Result<Output> {
+    let mut cmd = Command::new("docker");
+    cmd.args(args);
+    docker::output_within(cmd, docker::COMPOSE_LIMIT)
+}
+
+/// `docker`; fails naming the command and what it said on stderr.
+fn docker(args: &[&str]) -> Result<Output> {
+    docker::run(args, docker::COMPOSE_LIMIT)
+}
+
+/// `docker compose` for the addons' project; what it wrote to stdout.
+fn compose(args: &[&str]) -> Result<String> {
+    let file = format!("{COMPOSE_DIR}/compose.yml");
+    let all: Vec<&str> = ["compose", "-p", PROJECT, "-f", &file].into_iter().chain(args.iter().copied()).collect();
+    Ok(String::from_utf8_lossy(&docker(&all)?.stdout).into_owned())
+}
+
+fn new_token() -> Result<String> {
+    setup::token(48, b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+}
+
+/// A loopback address no other addon and not the panel's API holds.
+fn free_listen(state: &State) -> String {
+    loop {
+        let listen = format!("127.0.0.1:{}", setup::free_port());
+        if !taken(state, &listen, "") {
+            return listen;
+        }
+    }
+}
+
+fn taken(state: &State, listen: &str, except: &str) -> bool {
+    state.panel_api == listen || state.adapters.iter().any(|(id, a)| id != except && a.listen == listen)
+}
+
+/// "telegram 1.0.0", or the id alone for an addon of the admin's, which has no version here.
+fn shown(id: &str, a: &Installed) -> String {
+    if a.version.is_empty() { id.to_owned() } else { format!("{id} {}", a.version) }
+}
+
+/// Whether what runs is what is asked for: the same program, the same shape.
+fn same_build(b: &Installed, n: &Installed) -> bool {
+    b.source == n.source
+        && b.image == n.image
+        && b.digest == n.digest
+        && b.kind == n.kind
+        && b.mode == n.mode
+        && b.mem_mb == n.mem_mb
+        && b.permissions == n.permissions
+        && (n.source != EXTERNAL || b.listen == n.listen)
+}
+
+/// Installs an adapter from the catalog, or updates it to the catalog's build; a build that
+/// does not start leaves the one before it running.
+pub fn install(id: &str, panel: &str, say: &mut dyn FnMut(&str)) -> Result<()> {
+    if !valid_id(id) {
+        bail!("no adapter {id:?}");
+    }
+    let _lock = lock::acquire(Wait::Block, say)?;
+    let entry = catalog(panel)?.into_iter().find(|e| e.id == id).with_context(|| format!("the marketplace has no adapter {id}"))?;
+    let next = Installed {
+        version: entry.version,
+        image: entry.image,
+        digest: entry.digest,
+        protocol: entry.protocol,
+        kind: entry.kind,
+        mode: entry.mode,
+        mem_mb: entry.resources.mem_mb,
+        ..Default::default()
+    };
+    put(id, next, say)
+}
+
+/// Installs what the admin named in the panel instead of the catalog: an image pinned by its
+/// digest (custom) or a process of their own on a loopback port (external). Nothing signed
+/// vouches for it, so all of it passes sound() before anything runs.
+fn install_own(req: &Request, say: &mut dyn FnMut(&str)) -> Result<()> {
+    let _lock = lock::acquire(Wait::Block, say)?;
+    let mut next = Installed {
+        source: req.source.clone(),
+        protocol: PROTOCOL_2,
+        kind: req.kind.clone(),
+        mode: if req.mode.is_empty() { "http".into() } else { req.mode.clone() },
+        mem_mb: req.mem_mb,
+        permissions: req.permissions.clone(),
+        ..Default::default()
+    };
+    match req.source.as_str() {
+        CUSTOM => {
+            next.image = req.image.clone();
+            next.digest = req.digest.clone();
+        }
+        // A client of the panel serves nothing: it needs no address of its own.
+        EXTERNAL if req.url.is_empty() && next.mode == "client" => {}
+        EXTERNAL => {
+            next.listen = external_listen(&req.url).with_context(|| format!("{:?} is not http://127.0.0.1:<port>", req.url))?;
+        }
+        other => bail!("unknown source {other:?}"),
+    }
+    put(&req.id, next, say)
+}
+
+/// Runs next as id. The port and the tokens stay across updates of the same program (the
+/// panel reads them from the state); another source, or another image, gets its own.
+fn put(id: &str, mut next: Installed, say: &mut dyn FnMut(&str)) -> Result<()> {
+    let mut state = load_state()?;
+    let before = state.adapters.get(id).cloned();
+    if let Some(b) = &before
+        && b.status == "running"
+        && same_build(b, &next)
+    {
+        say(&format!("{} is installed already.", shown(id, b)));
+        return Ok(());
+    }
+    let same = before.as_ref().filter(|b| b.source == next.source && (next.source != CUSTOM || b.image == next.image));
+    if next.listen.is_empty() {
+        next.listen = match same {
+            Some(b) if b.source != EXTERNAL && !b.listen.is_empty() => b.listen.clone(),
+            _ => free_listen(&state),
+        };
+    } else if taken(&state, &next.listen, id) {
+        bail!("{} is taken by another addon or the panel's API", next.listen);
+    }
+    next.token = match same {
+        Some(b) if !b.token.is_empty() => b.token.clone(),
+        _ => new_token()?,
+    };
+    if next.v2() {
+        next.panel_token = match same {
+            Some(b) if !b.panel_token.is_empty() => b.panel_token.clone(),
+            _ => new_token()?,
+        };
+        if state.panel_api.is_empty() {
+            state.panel_api = free_listen(&state);
+        }
+    }
+    next.status = "running".into();
+    next.at = clock::rfc3339();
+    if !sound(id, &next) {
+        bail!("the request for {id} is not sound");
+    }
+    fetch(&next, say)?;
+    state.adapters.insert(id.to_owned(), next.clone());
+    let started = up(&mut state, say).and_then(|()| wait_started(id, &next, Duration::from_secs(30)));
+    if let Err(e) = started {
+        match before {
+            Some(b) => {
+                let was = if b.version.is_empty() { "the one before" } else { b.version.as_str() };
+                say(&format!("{} did not start: going back to {was}", shown(id, &next)));
+                state.adapters.insert(id.to_owned(), b);
+            }
+            None => {
+                state.adapters.remove(id);
+            }
+        }
+        let back = up(&mut state, say);
+        save_state(&mut state)?;
+        back?;
+        return Err(e.context(format!("{} did not start", shown(id, &next))));
+    }
+    save_state(&mut state)?;
+    say(&format!("{} runs on {}.", shown(id, &next), next.listen));
+    Ok(())
+}
+
+/// Stops an adapter and forgets it; the panel keeps its settings and payments.
+pub fn remove(id: &str, say: &mut dyn FnMut(&str)) -> Result<()> {
+    let _lock = lock::acquire(Wait::Block, say)?;
+    let mut state = load_state()?;
+    if state.adapters.remove(id).is_none() {
+        bail!("{id} is not installed");
+    }
+    let r = up(&mut state, say);
+    save_state(&mut state)?;
+    r?;
+    say(&format!("{id} is removed."));
+    Ok(())
+}
+
+/// The version of the panel installed here, whose catalog the addons come from; a node has
+/// no addons.
+pub fn panel_version() -> Result<String> {
+    let install = crate::ops::Install::load()?;
+    install.require_panel()?;
+    Ok(install.version())
+}
+
+/// apply for the panel installed here.
+pub fn apply_here(say: &mut dyn FnMut(&str)) -> Result<()> {
+    apply(&panel_version()?, say)
+}
+
+/// Does what the panel asked for and tells it how each request went.
+pub fn apply(panel: &str, say: &mut dyn FnMut(&str)) -> Result<()> {
+    let _lock = lock::acquire(Wait::Block, say)?;
+    let Some(dir) = panel_dir(false)? else { return Ok(()) };
+    let queue = match queue_dir() {
+        Ok(q) => q,
+        Err(e) => {
+            say(&format!("addons/{REQUESTS} is not a directory, removed: {e:#}"));
+            dir.discard(REQUESTS)?;
+            None
+        }
+    };
+    let Some(queue) = queue else { return Ok(()) };
+    // The id is the queued name's, which request_name checked.
+    drain(&queue, say, &mut |req: &Request, say: &mut dyn FnMut(&str)| -> Result<()> {
+        let result = match (req.action.as_str(), req.source.as_str()) {
+            ("install", "") => install(&req.id, panel, say),
+            ("install", _) => install_own(req, say),
+            ("remove", _) => remove(&req.id, say),
+            _ => Err(anyhow::anyhow!("unknown request {} {:?}", req.action, req.id)),
+        };
+        let mut state = load_state()?;
+        state.request = Some(LastRequest {
+            id: req.id.clone(),
+            action: req.action.clone(),
+            state: if result.is_ok() { "done" } else { "failed" }.into(),
+            error: result.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default(),
+            at: clock::rfc3339(),
+        });
+        save_state(&mut state)?;
+        result
+    })
+}
+
+/// `mikan addon list`: what runs here and what the marketplace offers.
+pub fn list(panel: &str) -> Result<()> {
+    let state = load_state()?;
+    if state.adapters.is_empty() {
+        println!("No addons installed.");
+    }
+    for (id, a) in &state.adapters {
+        let source = if a.source.is_empty() { "official" } else { &a.source };
+        println!("{id:<16} {:<10} {:<8} {source:<9} {}", a.version, a.status, a.listen);
+    }
+    match catalog(panel) {
+        Ok(entries) => {
+            println!("\nIn the marketplace:");
+            for e in entries {
+                let name = e.name.get("en").or_else(|| e.name.values().next()).cloned().unwrap_or_default();
+                let mark = match state.adapters.get(&e.id) {
+                    Some(a) if a.digest == e.digest => "installed",
+                    Some(_) => "update",
+                    None => "",
+                };
+                println!("{:<16} {:<10} {:<10} {name}", e.id, e.version, mark);
+            }
+        }
+        Err(e) => println!("\nThe marketplace is out of reach: {e:#}"),
+    }
+    Ok(())
+}
+
+/// Stops every adapter (mikan uninstall, a restore); the state stays with the data.
+pub fn down() {
+    if Path::new(COMPOSE_DIR).join("compose.yml").exists() {
+        let _ = compose(&["down", "--remove-orphans"]);
+    }
+    // No custom addon is left to call the panel there; a restore opens it again in resume.
+    sync_firewall("", &mut crate::out);
+}
+
+/// The bridge goes with mikan (mikan uninstall), after the addons are down.
+pub fn drop_network() {
+    // A network that is not there, or still in use, stays: uninstall goes on either way.
+    let _ = docker_output(&["network", "rm", NETWORK]);
+}
+
+/// Writes this command's version into the state the panel reads when it is not there yet:
+/// the panel offers addons of protocol 2 only to a host that says it runs them, and a host
+/// that never installed one would otherwise never say so.
+pub fn touch(say: &mut dyn FnMut(&str)) {
+    let run = || -> Result<()> {
+        let _lock = lock::acquire(Wait::Block, &mut |_| {})?;
+        let mut state = load_state()?;
+        if state.host_version == crate::version() && panel_dir(false)?.is_some_and(|d| d.exists("state.json")) {
+            return Ok(());
+        }
+        save_state(&mut state)
+    };
+    if let Err(e) = run() {
+        say(&format!("Addons: the panel is not told this host's version: {e:#}"));
+    }
+}
+
+/// Rebuild compose from validated state after restore; never run a compose file supplied
+/// by a backup archive. Synchronize the panel's adapter tokens with root's state, and the
+/// bridge's gateway, which a new server may have elsewhere.
+pub fn resume(say: &mut dyn FnMut(&str)) -> Result<()> {
+    let mut state = load_state()?;
+    let started = up(&mut state, say);
+    save_state(&mut state)?;
+    started
+}
+
+#[cfg(test)]
+mod tests {
+    use super::catalog::CATALOG_URL;
+    use super::*;
+    use crate::testdir::tmpdir;
+
+    // The panel (Go) reads the same state: the field names are the contract.
+    #[test]
+    fn state_matches_the_panel() {
+        let mut s = State::default();
+        s.adapters.insert(
+            "yookassa".into(),
+            Installed {
+                version: "1.0.0".into(),
+                image: "ghcr.io/getmikan/adapter-yookassa".into(),
+                digest: "sha256:1".into(),
+                listen: "127.0.0.1:41873".into(),
+                token: "t".into(),
+                protocol: PROTOCOL,
+                kind: "payment".into(),
+                mode: "http".into(),
+                status: "running".into(),
+                at: "2026-10-01T00:00:00Z".into(),
+                ..Default::default()
+            },
+        );
+        s.request = Some(LastRequest {
+            id: "yookassa".into(),
+            action: "install".into(),
+            state: "done".into(),
+            error: String::new(),
+            at: "x".into(),
+        });
+        let v: serde_json::Value = serde_json::to_value(&s).unwrap();
+        let a = &v["adapters"]["yookassa"];
+        for k in ["version", "digest", "listen", "token", "protocol", "kind", "mode", "status", "at"] {
+            assert!(a.get(k).is_some(), "{k}");
+        }
+        assert_eq!((a["protocol"].as_u64(), a["kind"].as_str(), a["mode"].as_str()), (Some(1), Some("payment"), Some("http")));
+        assert_eq!(v["request"]["state"], "done");
+        let go = fs::read_to_string("../internal/panel/addons/addons.go").unwrap();
+        for tag in [
+            "`json:\"listen\"`",
+            "`json:\"token\"`",
+            "`json:\"status\"`",
+            "`json:\"adapters\"`",
+            "`json:\"request,omitempty\"`",
+            "`json:\"state\"`",
+            "`json:\"protocol,omitempty\"`",
+            "`json:\"kind,omitempty\"`",
+            "`json:\"mode,omitempty\"`",
+            "`json:\"panel_token,omitempty\"`",
+            "`json:\"panel_api,omitempty\"`",
+            "`json:\"host_version,omitempty\"`",
+            "`json:\"panel_api_bridge,omitempty\"`",
+            "`json:\"source,omitempty\"`",
+            "`json:\"permissions,omitempty\"`",
+        ] {
+            assert!(go.contains(tag), "the panel has no {tag}");
+        }
+        assert!(go.contains(&format!("const CatalogURL = \"{CATALOG_URL}\"")), "the panel's catalog URL differs");
+    }
+
+    // A state written before protocol 2 has no protocol, kind or mode, and the fields since
+    // dropped (image_id, error) are ignored. It is read as it was meant and written the new way.
+    #[test]
+    fn an_old_state_is_read_as_a_payment_adapter() {
+        let d = tmpdir("old-state");
+        let root_state = d.join("state.json");
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let entry = |image: &str, status: &str, extra: &str| {
+            format!(
+                r#"{{"version":"1.0.0","image":"{image}","digest":"{digest}","listen":"127.0.0.1:45615","token":"{}","status":"{status}","at":"x"{extra}}}"#,
+                "a".repeat(48)
+            )
+        };
+        let state = format!(
+            r#"{{"adapters":{{"yookassa":{},"loaded":{},"elsewhere":{},"failed":{}}}}}"#,
+            entry("ghcr.io/getmikan/adapter-yookassa", "running", ""),
+            entry("ghcr.io/getmikan/adapter-cryptobot", "running", &format!(r#","image_id":"sha256:{}","error":"x""#, "e".repeat(64))),
+            entry("docker.io/library/alpine", "running", ""),
+            entry("ghcr.io/getmikan/adapter-stars", "failed", "")
+        );
+        fs::write(&root_state, state).unwrap();
+        let s = load_from(&root_state).unwrap();
+        assert_eq!(s.adapters.keys().collect::<Vec<_>>(), ["loaded", "yookassa"]);
+        for a in s.adapters.values() {
+            assert_eq!((a.protocol, a.kind.as_str(), a.mode.as_str()), (PROTOCOL, "payment", "http"));
+        }
+        assert!(load_from(&d.join("none.json")).unwrap().adapters.is_empty(), "no state is no adapters");
+        let written = serde_json::to_value(&s).unwrap();
+        assert_eq!(written["adapters"]["yookassa"]["protocol"], 1);
+        assert!(written["adapters"]["loaded"].get("image_id").is_none());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    // The panel's API address comes from root's state only when it is a loopback address.
+    #[test]
+    fn panel_api_address() {
+        let d = tmpdir("panel-api");
+        let root_state = d.join("state.json");
+        fs::write(&root_state, r#"{"adapters":{},"panel_api":"0.0.0.0:41990"}"#).unwrap();
+        assert_eq!(load_from(&root_state).unwrap().panel_api, "");
+        fs::write(&root_state, r#"{"adapters":{},"panel_api":"127.0.0.1:41990"}"#).unwrap();
+        assert_eq!(load_from(&root_state).unwrap().panel_api, "127.0.0.1:41990");
+        fs::remove_dir_all(&d).unwrap();
+    }
+}
